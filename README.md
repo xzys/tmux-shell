@@ -33,6 +33,7 @@ Actions:
 - `capture`
 - `send`
 - `keys`
+- `run`
 - `kill`
 - `kill_all`
 
@@ -81,6 +82,25 @@ tmux_shell({
 })
 ```
 
+Run a command in an interactive shell and wait for its prompt:
+
+```ts
+tmux_shell({
+  action: "start",
+  sessionId: "project-shell",
+  command: "zsh",
+  cwd: "/path/to/project",
+})
+
+tmux_shell({
+  action: "run",
+  sessionId: "project-shell",
+  text: "npm test",
+})
+```
+
+`start` captures and stores the complete rendered prompt line for recognized interactive shells, including any right-aligned status prompt. `run` polls until that exact prompt is the last non-empty pane line, then sends a UI notification and returns the captured output. Exact matching prevents echoed commands or ordinary output ending in `$`, `%`, `#`, or `>` from producing false completion notifications. Pass `prompt` explicitly for an unrecognized shell or custom prompt; if a command changes the rendered prompt itself, capture and use the new exact prompt line.
+
 Interrupt with keys:
 
 ```ts
@@ -89,6 +109,12 @@ tmux_shell({
   sessionId: "api-dev",
   keys: ["C-c"],
 })
+```
+
+## Testing
+
+```sh
+node --test --experimental-strip-types prompt.test.ts
 ```
 
 ## Notes

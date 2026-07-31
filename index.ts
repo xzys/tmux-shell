@@ -11,15 +11,25 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+	extractPromptFromCapture,
+	isInteractiveShellCommand,
+	promptMatchesCapture,
+} from "./prompt.ts";
 
 const TOOL_NAME = "tmux_shell";
 const DEFAULT_HEIGHT = 10;
+const PROMPT_POLL_MS = 300;
+const PROMPT_DETECT_TIMEOUT_MS = 5000;
+const PROMPT_DEFAULT_TIMEOUT_MS = 30000;
 const OPT_PREFIX = "@pi_tmux_shell_";
 const OPT_HOST = `${OPT_PREFIX}host`;
 const OPT_SESSION = `${OPT_PREFIX}session`;
 const OPT_NAME = `${OPT_PREFIX}name`;
 const OPT_COMMAND = `${OPT_PREFIX}command`;
 const OPT_EXIT_DIR = `${OPT_PREFIX}exit_dir`;
+const OPT_PROMPT = `${OPT_PREFIX}prompt`;
 
 interface ManagedPane {
 	sessionId: string;
@@ -32,6 +42,7 @@ interface ManagedPane {
 	windowId: string;
 	paneTop: number;
 	exitDir: string;
+	prompt: string;
 }
 
 function stripAnsi(text: string): string {
@@ -145,6 +156,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 				`#{${OPT_NAME}}`,
 				`#{${OPT_COMMAND}}`,
 				`#{${OPT_EXIT_DIR}}`,
+				`#{${OPT_PROMPT}}`,
 			].join("\t"),
 		]);
 		if (result.code !== 0) {
@@ -166,6 +178,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 				name,
 				storedCommand,
 				exitDir,
+				prompt,
 			] = line.split("\t");
 			if (!sessionId || paneHost !== host) continue;
 			panes.push({
@@ -179,6 +192,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 				windowId: windowId || "",
 				paneTop: Number.parseInt(paneTop || "0", 10) || 0,
 				exitDir: exitDir || "",
+				prompt: prompt || "",
 			});
 		}
 
@@ -207,12 +221,47 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 		return trimPaneOutput(stripAnsi(result.stdout));
 	}
 
-	async function capturePaneFull(paneId: string): Promise<string> {
-		const result = await pi.exec("tmux", ["capture-pane", "-p", "-J", "-S", "-", "-t", paneId]);
+	async function capturePaneFull(paneId: string, signal?: AbortSignal): Promise<string> {
+		const result = await pi.exec("tmux", ["capture-pane", "-p", "-J", "-S", "-", "-t", paneId], { signal });
 		if (result.code !== 0) {
 			throw new Error(`tmux capture-pane failed: ${result.stderr || result.stdout}`);
 		}
 		return trimPaneOutput(stripAnsi(result.stdout));
+	}
+
+	async function detectPrompt(paneId: string): Promise<string> {
+		return extractPromptFromCapture(await capturePaneFull(paneId));
+	}
+
+	async function runAndWait(
+		paneId: string,
+		text: string,
+		prompt: string,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<{ output: string; completed: boolean; elapsedMs: number }> {
+		const initialOutput = await capturePaneFull(paneId, signal);
+		await pi.exec("tmux", ["send-keys", "-l", "-t", paneId, text], { signal });
+		await pi.exec("tmux", ["send-keys", "-t", paneId, "Enter"], { signal });
+
+		const start = Date.now();
+		const deadline = start + timeoutMs;
+		let lastOutput = initialOutput;
+
+		while (Date.now() < deadline) {
+			const remainingMs = deadline - Date.now();
+			await delay(Math.min(PROMPT_POLL_MS, remainingMs), undefined, { signal });
+			if (signal?.aborted) throw new Error("Aborted");
+			if (Date.now() >= deadline) break;
+
+			const captured = await capturePaneFull(paneId, signal);
+			lastOutput = captured;
+			if (captured !== initialOutput && promptMatchesCapture(captured, prompt)) {
+				return { output: captured, completed: true, elapsedMs: Date.now() - start };
+			}
+		}
+
+		return { output: lastOutput, completed: false, elapsedMs: Date.now() - start };
 	}
 
 	async function formatCapturedText(text: string): Promise<{ text: string; filePath?: string }> {
@@ -399,9 +448,10 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 			"Use `capture` to inspect live output, `send` or `keys` to interact with a running session, and `kill` when you want to stop it manually.",
 			"When the command exits on its own, the tool sends a `tmux_shell_exit` message with the exit code and captured output; wait for that message instead of polling with sleep/capture loops.",
 			"Use built-in `bash` for short-lived, non-interactive commands that do not need a persistent terminal.",
+			"Use `run` for commands in an interactive shell session. It polls until the shell prompt is the last line, then notifies the user and returns the capture. Prefer `--no-pager | cat` for commands that may invoke a pager.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["start", "list", "capture", "send", "keys", "kill", "kill_all"] as const, {
+			action: StringEnum(["start", "list", "capture", "send", "keys", "run", "kill", "kill_all"] as const, {
 				description: "Action to perform",
 			}),
 			sessionId: Type.Optional(
@@ -421,8 +471,14 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 					description: "tmux keys to send, for example ['C-c'] or ['Enter'].",
 				}),
 			),
+			prompt: Type.Optional(
+				Type.String({ description: "Exact rendered shell prompt line for run. Auto-detected when an interactive shell starts, including any right-aligned status prompt." }),
+			),
+			timeout: Type.Optional(
+				Type.Number({ description: "Timeout in milliseconds for run (default: 30000)." }),
+			),
 		}),
-		async execute(_toolCallId, params, signal) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			switch (params.action) {
 				case "start": {
 					const command = params.command?.trim();
@@ -509,6 +565,18 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 					await writeFile(goPath, "", "utf8");
 
 					await new Promise((resolve) => setTimeout(resolve, 300));
+					let detectedPrompt = "";
+					if (isInteractiveShellCommand(command)) {
+						const promptDeadline = Date.now() + PROMPT_DETECT_TIMEOUT_MS;
+						while (!detectedPrompt && Date.now() < promptDeadline) {
+							try { detectedPrompt = await detectPrompt(paneId); } catch { break; }
+							if (!detectedPrompt) await new Promise((resolve) => setTimeout(resolve, 150));
+						}
+						if (detectedPrompt) {
+							await pi.exec("tmux", ["set-option", "-p", "-t", paneId, OPT_PROMPT, detectedPrompt], { signal }).catch(() => {});
+						}
+					}
+
 					let preview = "";
 					try { preview = await capturePane(paneId, Math.max(20, Math.floor(params.lines ?? 40))); } catch { /* pane may exit instantly */ }
 					const formatted = await formatCapturedText(preview || "(waiting for output...)");
@@ -527,6 +595,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 							paneId,
 							command,
 							cwd: params.cwd,
+							prompt: detectedPrompt || undefined,
 							filePath: formatted.filePath,
 						},
 					};
@@ -613,6 +682,54 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 					return {
 						content: [{ type: "text", text: `Sent keys to session '${sessionId}' (${pane.paneId}).` }],
 						details: { action: "keys", sessionId, paneId: pane.paneId, keys: params.keys },
+					};
+				}
+
+				case "run": {
+					const sessionId = params.sessionId?.trim();
+					if (!sessionId) throw new Error("'sessionId' is required for run");
+					if (params.text === undefined) throw new Error("'text' is required for run");
+					const pane = await getManagedPane(sessionId);
+					if (!pane) throw new Error(`Unknown tmux_shell session: '${sessionId}'`);
+					if (!pane.alive) throw new Error(`Session '${sessionId}' is not running.`);
+
+					const promptText = params.prompt?.trim() || pane.prompt;
+					if (!promptText) {
+						throw new Error(
+							`No prompt configured for session '${sessionId}'. Pass 'prompt', or start an interactive shell to auto-detect it.`,
+						);
+					}
+
+					const timeoutMs = Math.max(1000, Math.floor(params.timeout ?? PROMPT_DEFAULT_TIMEOUT_MS));
+					const result = await runAndWait(pane.paneId, params.text, promptText, timeoutMs, signal);
+					const formatted = await formatCapturedText(result.output || "(no output)");
+					const elapsed = (result.elapsedMs / 1000).toFixed(1);
+					const status = result.completed
+						? `completed in ${elapsed}s`
+						: `timed out after ${elapsed}s (prompt not detected)`;
+
+					if (result.completed && ctx.hasUI) {
+						ctx.ui.notify(`tmux_shell '${pane.name || sessionId}' is ready`, "info");
+					}
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Ran command in '${pane.name || sessionId}' (${sessionId}) — ${status}.\n\n${formatted.text}`,
+							},
+						],
+						details: {
+							action: "run",
+							sessionId,
+							paneId: pane.paneId,
+							text: params.text,
+							prompt: promptText,
+							completed: result.completed,
+							elapsedMs: result.elapsedMs,
+							timeoutMs,
+							filePath: formatted.filePath,
+						},
 					};
 				}
 
