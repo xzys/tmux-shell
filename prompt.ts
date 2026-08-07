@@ -37,9 +37,9 @@ function promptFacingPart(line: string): string {
 
 export function extractPromptFromCapture(capture: string): string {
 	const promptLine = lastNonEmptyLine(capture);
-	return /[#$%>❯➜]$/u.test(promptFacingPart(promptLine)) ? promptLine : "";
+	return /[#$%>❯➜]$/u.test(promptFacingPart(promptLine)) ? promptFacingPart(promptLine) : "";
 }
 
 export function promptMatchesCapture(capture: string, prompt: string): boolean {
-	return lastNonEmptyLine(capture) === prompt.trimEnd();
+	return promptFacingPart(lastNonEmptyLine(capture)) === prompt.trimEnd();
 }
