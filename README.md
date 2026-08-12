@@ -101,6 +101,10 @@ tmux_shell({
 
 `start` captures and stores the complete rendered prompt line for recognized interactive shells, including any right-aligned status prompt. `run` polls until that exact prompt is the last non-empty pane line, then sends a UI notification and returns the captured output. Exact matching prevents echoed commands or ordinary output ending in `$`, `%`, `#`, or `>` from producing false completion notifications. Pass `prompt` explicitly for an unrecognized shell or custom prompt; if a command changes the rendered prompt itself, capture and use the new exact prompt line.
 
+`timeout` (default 30s) bounds only the *inline* wait, never the command. If the prompt has not returned by then, `run` returns the capture so far and keeps watching the pane in the background; when the prompt reappears it sends pi a `tmux_shell_run_done` follow-up message with the full capture and elapsed time — the same delivery path `tmux_shell_exit` uses when a pane dies. The agent should wait for that message rather than polling with `capture`.
+
+Per session, one run is watched at a time: a new `run` supersedes the previous watcher, and a pane dying cancels it (the `tmux_shell_exit` message carries the output instead).
+
 Interrupt with keys:
 
 ```ts

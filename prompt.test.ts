@@ -14,16 +14,14 @@ test("classifies only an interactive shell executable", () => {
 	assert.equal(isInteractiveShellCommand("echo bash"), false);
 });
 
-test("extracts the complete rendered prompt line", () => {
+test("extracts the facing part of the rendered prompt line", () => {
 	const capture = [
 		"",
 		"[sachin@nanopim4]❯                                                                 pi-tmux-shell/git/main",
 	].join("\n");
 
-	assert.equal(
-		extractPromptFromCapture(capture),
-		"[sachin@nanopim4]❯                                                                 pi-tmux-shell/git/main",
-	);
+	// The right-aligned status prompt is dropped: it changes on cd and would break matching.
+	assert.equal(extractPromptFromCapture(capture), "[sachin@nanopim4]❯");
 });
 
 test("does not treat startup output as a shell prompt", () => {
@@ -56,9 +54,21 @@ test("does not mistake output ending in a prompt character for the prompt", () =
 });
 
 test("matches when the captured prompt is the last pane line", () => {
-	const prompt =
-		"[sachin@nanopim4]❯                                                        pi-tmux-shell/git/main";
-	const capture = ["done", prompt].join("\n");
+	const prompt = "[sachin@nanopim4]❯";
+	const capture = [
+		"done",
+		"[sachin@nanopim4]❯                                                        pi-tmux-shell/git/main",
+	].join("\n");
+
+	assert.equal(promptMatchesCapture(capture, prompt), true);
+});
+
+test("matches after the right-aligned status prompt changes", () => {
+	const prompt = "[sachin@nanopim4]❯";
+	const capture = [
+		"done",
+		"[sachin@nanopim4]❯                                                        some-other-repo/git/feature",
+	].join("\n");
 
 	assert.equal(promptMatchesCapture(capture, prompt), true);
 });

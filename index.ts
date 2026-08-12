@@ -21,6 +21,7 @@ import {
 const TOOL_NAME = "tmux_shell";
 const DEFAULT_HEIGHT = 10;
 const PROMPT_POLL_MS = 300;
+const PROMPT_BACKGROUND_POLL_MS = 1000;
 const PROMPT_DETECT_TIMEOUT_MS = 5000;
 const PROMPT_DEFAULT_TIMEOUT_MS = 30000;
 const OPT_PREFIX = "@pi_tmux_shell_";
@@ -104,6 +105,15 @@ interface SessionMeta {
 	exitDir: string;
 }
 
+interface RunWatch {
+	sessionId: string;
+	name: string;
+	paneId: string;
+	prompt: string;
+	text: string;
+	startedAt: number;
+}
+
 export default function tmuxShellExtension(pi: ExtensionAPI) {
 	if (!process.env.TMUX || !process.env.TMUX_PANE) {
 		return;
@@ -112,6 +122,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 	let hostPaneId: string | null = null;
 	let hostWindowId: string | null = null;
 	const exitWatchers = new Map<string, ReturnType<typeof setInterval>>();
+	const promptWatchers = new Map<string, ReturnType<typeof setInterval>>();
 	const sessionMetas = new Map<string, SessionMeta>();
 
 	async function discoverHostPane(): Promise<void> {
@@ -306,6 +317,11 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 		return { exitCode, output: trimPaneOutput(stripAnsi(output)) };
 	}
 
+	async function isPaneAlive(paneId: string): Promise<boolean> {
+		const result = await pi.exec("tmux", ["display-message", "-p", "-t", paneId, "#{pane_dead}"]);
+		return result.code === 0 && result.stdout.trim() !== "1";
+	}
+
 	async function readPaneDeadStatus(paneId: string): Promise<number | null> {
 		const result = await pi.exec("tmux", ["display-message", "-p", "-t", paneId, "#{pane_dead_status}"]);
 		if (result.code !== 0) return null;
@@ -345,6 +361,8 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 			triggerTurn: true,
 		});
 
+		// A run outstanding on this pane can never see its prompt again; the exit message carries the output.
+		stopPromptWatch(sessionId);
 		const timer = exitWatchers.get(sessionId);
 		if (timer) { clearInterval(timer); exitWatchers.delete(sessionId); }
 		sessionMetas.delete(sessionId);
@@ -377,7 +395,69 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 		exitWatchers.set(meta.sessionId, timer);
 	}
 
+	function stopPromptWatch(sessionId: string) {
+		const timer = promptWatchers.get(sessionId);
+		if (timer) { clearInterval(timer); promptWatchers.delete(sessionId); }
+	}
+
+	async function finishPromptReturn(watch: RunWatch, output: string): Promise<void> {
+		const { sessionId, paneId, name, text, startedAt } = watch;
+		const formatted = await formatCapturedText(output || "(no output)");
+		const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+		await pi.sendMessage({
+			customType: "tmux_shell_run_done",
+			content: [
+				`Tmux shell '${name}' (${sessionId}) finished a command after ${elapsed}s.\n`,
+				`Command: ${text}\n`,
+				`Pane: ${paneId}\n\n`,
+				formatted.text,
+			].join(""),
+			display: true,
+			details: { sessionId, name, paneId, text, elapsedMs: Date.now() - startedAt, filePath: formatted.filePath },
+		}, {
+			deliverAs: "followUp",
+			triggerTurn: true,
+		});
+	}
+
+	// Background half of `run`: once the inline wait gives up, keep polling for the shell prompt
+	// so a slow command still reports back instead of stranding the agent. Mirrors watchPaneExit.
+	function watchPromptReturn(watch: RunWatch) {
+		stopPromptWatch(watch.sessionId);
+		let finalizing = false;
+		const timer = setInterval(async () => {
+			if (finalizing) return;
+			let captured: string;
+			try {
+				captured = await capturePaneFull(watch.paneId);
+			} catch {
+				// The pane is gone; pane-died reporting owns this session now.
+				stopPromptWatch(watch.sessionId);
+				return;
+			}
+			if (!promptMatchesCapture(captured, watch.prompt)) return;
+			// remain-on-exit keeps dead panes capturable, so a stale prompt line can still match.
+			// Let pane-died own that case rather than reporting a completion that never happened.
+			if (!await isPaneAlive(watch.paneId).catch(() => false)) {
+				stopPromptWatch(watch.sessionId);
+				return;
+			}
+
+			finalizing = true;
+			try {
+				await finishPromptReturn(watch, captured);
+				stopPromptWatch(watch.sessionId);
+			} catch {
+				// Keep retrying: pi refuses follow-ups while busy, and dropping the watcher
+				// here would lose the completion notification entirely.
+				finalizing = false;
+			}
+		}, PROMPT_BACKGROUND_POLL_MS);
+		promptWatchers.set(watch.sessionId, timer);
+	}
+
 	function cleanupSession(sessionId: string) {
+		stopPromptWatch(sessionId);
 		const timer = exitWatchers.get(sessionId);
 		if (timer) { clearInterval(timer); exitWatchers.delete(sessionId); }
 		const meta = sessionMetas.get(sessionId);
@@ -429,6 +509,8 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => {
 		exitWatchers.forEach((timer) => clearInterval(timer));
 		exitWatchers.clear();
+		promptWatchers.forEach((timer) => clearInterval(timer));
+		promptWatchers.clear();
 		// Do not remove exit dirs here: panes may outlive reload/session switches, and their
 		// pane-died hooks need those paths so the next extension instance can rehydrate.
 		sessionMetas.clear();
@@ -448,7 +530,8 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 			"Use `capture` to inspect live output, `send` or `keys` to interact with a running session, and `kill` when you want to stop it manually.",
 			"When the command exits on its own, the tool sends a `tmux_shell_exit` message with the exit code and captured output; wait for that message instead of polling with sleep/capture loops.",
 			"Use built-in `bash` for short-lived, non-interactive commands that do not need a persistent terminal.",
-			"Use `run` for commands in an interactive shell session. It polls until the shell prompt is the last line, then notifies the user and returns the capture. Prefer `--no-pager | cat` for commands that may invoke a pager.",
+			"Use `run` for commands in an interactive shell session. It polls until the shell prompt is the last line, then returns the capture. Prefer `--no-pager | cat` for commands that may invoke a pager.",
+			"If a `run` command outlives its timeout, the tool keeps watching the pane in the background and sends a `tmux_shell_run_done` message with the capture once the prompt returns; wait for that message instead of polling with sleep/capture loops.",
 		],
 		parameters: Type.Object({
 			action: StringEnum(["start", "list", "capture", "send", "keys", "run", "kill", "kill_all"] as const, {
@@ -475,7 +558,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 				Type.String({ description: "Exact rendered shell prompt line for run. Auto-detected when an interactive shell starts, including any right-aligned status prompt." }),
 			),
 			timeout: Type.Optional(
-				Type.Number({ description: "Timeout in milliseconds for run (default: 30000)." }),
+				Type.Number({ description: "How long run waits inline before handing off to a background prompt watcher (default: 30000). The command is never interrupted; exceeding this only defers the result to a `tmux_shell_run_done` message." }),
 			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -701,22 +784,38 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 					}
 
 					const timeoutMs = Math.max(1000, Math.floor(params.timeout ?? PROMPT_DEFAULT_TIMEOUT_MS));
+					const startedAt = Date.now();
+					// A previous run on this session is superseded by this one.
+					stopPromptWatch(sessionId);
 					const result = await runAndWait(pane.paneId, params.text, promptText, timeoutMs, signal);
 					const formatted = await formatCapturedText(result.output || "(no output)");
 					const elapsed = (result.elapsedMs / 1000).toFixed(1);
 					const status = result.completed
 						? `completed in ${elapsed}s`
-						: `timed out after ${elapsed}s (prompt not detected)`;
+						: `still running after ${elapsed}s — watching for the prompt in the background`;
 
 					if (result.completed && ctx.hasUI) {
 						ctx.ui.notify(`tmux_shell '${pane.name || sessionId}' is ready`, "info");
+					} else if (!result.completed) {
+						watchPromptReturn({
+							sessionId,
+							name: pane.name || sessionId,
+							paneId: pane.paneId,
+							prompt: promptText,
+							text: params.text,
+							startedAt,
+						});
 					}
+
+					const followUpNote = result.completed
+						? ""
+						: "\n\nA `tmux_shell_run_done` message will arrive with the full capture when the prompt returns; do not poll for it.";
 
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Ran command in '${pane.name || sessionId}' (${sessionId}) — ${status}.\n\n${formatted.text}`,
+								text: `Ran command in '${pane.name || sessionId}' (${sessionId}) — ${status}.\n\n${formatted.text}${followUpNote}`,
 							},
 						],
 						details: {
@@ -726,6 +825,7 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 							text: params.text,
 							prompt: promptText,
 							completed: result.completed,
+							watching: !result.completed,
 							elapsedMs: result.elapsedMs,
 							timeoutMs,
 							filePath: formatted.filePath,
@@ -758,6 +858,8 @@ export default function tmuxShellExtension(pi: ExtensionAPI) {
 					}
 					exitWatchers.forEach((timer) => clearInterval(timer));
 					exitWatchers.clear();
+					promptWatchers.forEach((timer) => clearInterval(timer));
+					promptWatchers.clear();
 					sessionMetas.forEach((meta) => {
 						rm(meta.exitDir, { recursive: true, force: true }).catch(() => {});
 					});
